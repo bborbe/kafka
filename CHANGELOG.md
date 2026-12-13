@@ -8,6 +8,45 @@ Please choose versions by [Semantic Versioning](http://semver.org/).
 * MINOR version when you add functionality in a backwards-compatible manner, and
 * PATCH version when you make backwards-compatible bug fixes.
 
+## v1.30.7
+
+- chore: update go module dependencies
+
+## v1.30.6
+
+- chore: update Go to 1.27.5 and github.com/bborbe/collection to v1.21.10, github.com/bborbe/errors to v1.7.2, github.com/bborbe/http to v1.29.0, github.com/bborbe/kv to v1.21.32, github.com/bborbe/log to v1.7.11, github.com/bborbe/parse to v1.12.10, github.com/bborbe/run to v1.13.1, github.com/bborbe/time to v1.27.31, github.com/bborbe/validation to v1.5.13, github.com/onsi/ginkgo/v2 to v2.36.0, github.com/onsi/gomega to v1.45.0
+
+## v1.30.5
+
+- chore: update github.com/bborbe/http to v1.28.2, github.com/bborbe/parse to v1.12.9, github.com/bborbe/time to v1.27.30, github.com/onsi/ginkgo/v2 to v2.35.0
+
+## v1.30.4
+
+- chore: update github.com/IBM/sarama to v1.62.0, github.com/bborbe/collection to v1.21.9, github.com/bborbe/errors to v1.7.1, github.com/bborbe/http to v1.28.0, github.com/bborbe/kv to v1.21.31, github.com/bborbe/log to v1.7.10, github.com/bborbe/parse to v1.12.8, github.com/bborbe/run to v1.13.0, github.com/bborbe/time to v1.27.29, github.com/bborbe/validation to v1.5.12
+
+## v1.30.3
+
+- fix: Treat a broker network timeout (i/o timeout, connection timed out) as a transient broker-unreachable error so a consumer no longer reports it to Sentry on every retry during a broker outage
+
+## v1.30.2
+
+- chore: remove stale vulnerability ignore IDs that no longer apply
+
+## v1.30.1
+
+- fix: Persist the resume offset through the OffsetManager when skipping corrupt batches so durable consumers do not re-walk the corrupt range after a restart
+- test: Add a two-partition isolation regression test proving one closed partition consumer does not abort the whole consumer
+- fix: Treat a closed partition consumer channel as recoverable and recreate the consumer at the last good offset instead of aborting every partition
+- fix: Treat a broken pipe (syscall.EPIPE) on a broker write as a transient broker-unreachable error so it no longer aborts the partition
+- fix(ci): install Trivy from a `signed-by` keyring instead of the removed `apt-key`. The `Install Trivy` step died with `sudo: 'apt-key': command not found` on the current Ubuntu runner image, failing every PR's required `test` check before any Go code compiled.
+
+## v1.30.0
+
+- feat: add `ClassifyError` with `ErrorClass` values `corruption`, `broker_side` and `other` for consumer error classification
+- feat: attach the next-expected offset as error context data on consumer errors in `Consume`
+- fix: remove the duplicated `glog.Warningf` from `NewConsumerErrorHandler` so a consumer error is reported once
+- feat: add `error_class` label to `kafka_consumer_error_counter` and an `ErrorClass` parameter to `MetricsConsumer.ErrorCounterInc`, fed from `ClassifyError` by the consumer error handler
+
 ## v1.29.14
 
 - chore: update Go to 1.27.4 and github.com/bborbe/collection to v1.21.7, github.com/bborbe/kv to v1.21.29, github.com/bborbe/parse to v1.12.7, github.com/bborbe/run to v1.11.11, github.com/bborbe/time to v1.27.28

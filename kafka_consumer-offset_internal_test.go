@@ -112,7 +112,7 @@ func (f *fakeMetricsConsumer) CurrentOffset(Topic, Partition, Offset) {}
 
 func (f *fakeMetricsConsumer) HighWaterMarkOffset(Topic, Partition, Offset) {}
 
-func (f *fakeMetricsConsumer) ErrorCounterInc(Topic, Partition) {}
+func (f *fakeMetricsConsumer) ErrorCounterInc(Topic, Partition, ErrorClass) {}
 
 func (f *fakeMetricsConsumer) CorruptBatchSkippedCounterInc(Topic, Partition) {
 	atomic.AddInt32(&f.corruptBatchSkippedCount, 1)
@@ -657,6 +657,76 @@ func TestConsume_PartitionConsumerClosed_RecoversAndContinues(t *testing.T) {
 	}
 	if !errors.Is(consumeErr, context.Canceled) {
 		t.Errorf("expected Consume to end with context.Canceled, got: %v", consumeErr)
+	}
+}
+
+// partitionDispatchConsumer overrides ConsumePartition so the two partition goroutines dispatch
+// without appending to testSaramaConsumer.consumePartitionCalls, which is not concurrency-safe.
+type partitionDispatchConsumer struct {
+	*testSaramaConsumer
+	fn func(partition int32, offset int64) (sarama.PartitionConsumer, error)
+}
+
+func (c *partitionDispatchConsumer) ConsumePartition(
+	_ string,
+	partition int32,
+	offset int64,
+) (sarama.PartitionConsumer, error) {
+	return c.fn(partition, offset)
+}
+
+// TestConsume_TwoPartitions_OneClosedDoesNotAbortTheOther locks the NUKE-PROD-AJ failure mode:
+// one partition's normal channel teardown must not escalate to a whole-consumer abort. Each
+// partition must recover once and keep running until the context is cancelled.
+func TestConsume_TwoPartitions_OneClosedDoesNotAbortTheOther(t *testing.T) {
+	var count0, count1 int32
+	dispatch := func(partition int32, _ int64) (sarama.PartitionConsumer, error) {
+		switch {
+		case partition == 0 && atomic.AddInt32(&count0, 1) == 1:
+			return newClosedErrorsPartitionConsumer(), nil
+		case partition == 1 && atomic.AddInt32(&count1, 1) == 1:
+			return newClosedErrorsPartitionConsumer(), nil
+		}
+		return &fakePartitionConsumer{
+			messages: make(chan *sarama.ConsumerMessage),
+			errors:   make(chan *sarama.ConsumerError),
+		}, nil
+	}
+	c := newClosedRecoveryConsumer(
+		&testSaramaClient{partitions: []int32{0, 1}},
+		&partitionDispatchConsumer{testSaramaConsumer: &testSaramaConsumer{}, fn: dispatch},
+		&fakeOffsetManager{nextOffset: Offset(100), fallbackOffset: OffsetOldest},
+		&fakeMessageHandlerBatch{},
+		1,
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var consumeErr error
+	done := make(chan struct{})
+	go func() {
+		consumeErr = c.Consume(ctx)
+		close(done)
+	}()
+
+	waitForCalls(&count0, 2)
+	waitForCalls(&count1, 2)
+	cancel()
+	<-done
+
+	if consumeErr == nil {
+		t.Fatalf("expected Consume to return an error after cancellation")
+	}
+	if !errors.Is(consumeErr, context.Canceled) {
+		t.Errorf("expected context.Canceled, got: %v", consumeErr)
+	}
+	if errors.Is(consumeErr, errPartitionConsumerClosed) {
+		t.Errorf("a closed partition must not abort the whole consumer: %v", consumeErr)
+	}
+	if got := atomic.LoadInt32(&count0); got != 2 {
+		t.Errorf("expected partition 0 to recover exactly once, got %d calls", got)
+	}
+	if got := atomic.LoadInt32(&count1); got != 2 {
+		t.Errorf("expected partition 1 to recover exactly once, got %d calls", got)
 	}
 }
 
@@ -1248,6 +1318,172 @@ func TestSkipAndAdvance_NewOffsetNegative_UsesHighWaterMark(t *testing.T) {
 	// so only one ConsumePartition call happens (at HWM)
 	if len(consumedOffsets) != 1 || consumedOffsets[0] != highWaterMark {
 		t.Errorf("expected consumed offset [500], got %v", consumedOffsets)
+	}
+}
+
+// TestSkipAndAdvance_PersistsHealthyOffsetThroughOffsetManager verifies that a successful skip
+// records the first healthy offset through the configured OffsetManager before recreating the
+// partition consumer, so a durable offset store can resume past the corrupt range after a restart.
+func TestSkipAndAdvance_PersistsHealthyOffsetThroughOffsetManager(t *testing.T) {
+	topic := Topic("test-topic")
+	partition := Partition(0)
+	corruptOffset := Offset(100)
+	healthyOffset := Offset(200)
+
+	om := &fakeOffsetManager{fallbackOffset: OffsetOldest}
+	oldPC := &fakePartitionConsumer{
+		messages:            make(chan *sarama.ConsumerMessage, 10),
+		highWaterMarkOffset: 1000,
+	}
+	newPC := &fakePartitionConsumer{messages: make(chan *sarama.ConsumerMessage, 10)}
+	fakeConsumer := &testSaramaConsumer{
+		consumePartitionFn: func(string, int32, int64) (sarama.PartitionConsumer, error) {
+			return newPC, nil
+		},
+	}
+	c := &offsetConsumer{
+		topic:           topic,
+		offsetManager:   om,
+		metrics:         &fakeMetricsConsumer{},
+		consumerOptions: ConsumerOptions{SkipCorruptBatches: true},
+		skipper:         &fakeSkipper{healthyOffset: healthyOffset},
+	}
+
+	resultPC, resultOffset, err := c.skipAndAdvance(
+		context.Background(),
+		fakeConsumer,
+		oldPC,
+		partition,
+		corruptOffset,
+	)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resultPC != newPC {
+		t.Errorf("expected the recreated partition consumer to be returned")
+	}
+	if resultOffset != healthyOffset {
+		t.Errorf("expected offset %d, got %d", healthyOffset, resultOffset)
+	}
+	if got := atomic.LoadInt32(&om.markOffsetCalled); got != 1 {
+		t.Errorf("expected MarkOffset called 1 time, got %d", got)
+	}
+	if om.markOffsetTopic != topic {
+		t.Errorf("expected MarkOffset topic %q, got %q", topic, om.markOffsetTopic)
+	}
+	if om.markOffsetPart != partition {
+		t.Errorf("expected MarkOffset partition %d, got %d", partition, om.markOffsetPart)
+	}
+	if om.markOffsetOffset != healthyOffset {
+		t.Errorf("expected MarkOffset offset %d, got %d", healthyOffset, om.markOffsetOffset)
+	}
+}
+
+// TestSkipAndAdvance_PersistsHighWaterMarkWhenCorruptionExtendsToEnd verifies that when the corrupt
+// range reaches the end of the partition, the high water mark is persisted as the resume position.
+func TestSkipAndAdvance_PersistsHighWaterMarkWhenCorruptionExtendsToEnd(t *testing.T) {
+	topic := Topic("test-topic")
+	partition := Partition(0)
+	corruptOffset := Offset(100)
+	highWaterMark := int64(500)
+
+	om := &fakeOffsetManager{fallbackOffset: OffsetOldest}
+	oldPC := &fakePartitionConsumer{
+		messages:            make(chan *sarama.ConsumerMessage, 10),
+		highWaterMarkOffset: highWaterMark,
+	}
+	newPC := &fakePartitionConsumer{messages: make(chan *sarama.ConsumerMessage, 10)}
+	fakeConsumer := &testSaramaConsumer{
+		consumePartitionFn: func(string, int32, int64) (sarama.PartitionConsumer, error) {
+			return newPC, nil
+		},
+	}
+	c := &offsetConsumer{
+		topic:           topic,
+		offsetManager:   om,
+		metrics:         &fakeMetricsConsumer{},
+		consumerOptions: ConsumerOptions{SkipCorruptBatches: true},
+		skipper:         &fakeSkipper{healthyOffset: Offset(-1)},
+	}
+
+	resultPC, resultOffset, err := c.skipAndAdvance(
+		context.Background(),
+		fakeConsumer,
+		oldPC,
+		partition,
+		corruptOffset,
+	)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resultPC != newPC {
+		t.Errorf("expected the recreated partition consumer to be returned")
+	}
+	if resultOffset != Offset(highWaterMark) {
+		t.Errorf("expected offset %d, got %d", highWaterMark, resultOffset)
+	}
+	if om.markOffsetOffset != Offset(highWaterMark) {
+		t.Errorf("expected MarkOffset offset %d, got %d", highWaterMark, om.markOffsetOffset)
+	}
+	if got := atomic.LoadInt32(&om.markOffsetCalled); got != 1 {
+		t.Errorf("expected MarkOffset called 1 time, got %d", got)
+	}
+}
+
+// TestSkipAndAdvance_MarkOffsetError_PropagatesWithoutRecreating verifies that a failed store write
+// fails the skip loudly and does not leak a replacement partition consumer.
+func TestSkipAndAdvance_MarkOffsetError_PropagatesWithoutRecreating(t *testing.T) {
+	topic := Topic("test-topic")
+	partition := Partition(0)
+	corruptOffset := Offset(100)
+	healthyOffset := Offset(200)
+
+	om := &fakeOffsetManager{
+		fallbackOffset: OffsetOldest,
+		markOffsetErr:  stderrors.New("offset store unavailable"),
+	}
+	oldPC := &fakePartitionConsumer{
+		messages:            make(chan *sarama.ConsumerMessage, 10),
+		highWaterMarkOffset: 1000,
+	}
+	newPC := &fakePartitionConsumer{messages: make(chan *sarama.ConsumerMessage, 10)}
+	fakeConsumer := &testSaramaConsumer{
+		consumePartitionFn: func(string, int32, int64) (sarama.PartitionConsumer, error) {
+			return newPC, nil
+		},
+	}
+	c := &offsetConsumer{
+		topic:           topic,
+		offsetManager:   om,
+		metrics:         &fakeMetricsConsumer{},
+		consumerOptions: ConsumerOptions{SkipCorruptBatches: true},
+		skipper:         &fakeSkipper{healthyOffset: healthyOffset},
+	}
+
+	resultPC, _, err := c.skipAndAdvance(
+		context.Background(),
+		fakeConsumer,
+		oldPC,
+		partition,
+		corruptOffset,
+	)
+
+	if err == nil {
+		t.Fatalf("expected error, got nil")
+	}
+	if resultPC != nil {
+		t.Errorf("expected nil consumer on store failure, got %v", resultPC)
+	}
+	if len(fakeConsumer.consumePartitionCalls) != 0 {
+		t.Errorf(
+			"expected no replacement partition consumer after failed store write, got %d calls",
+			len(fakeConsumer.consumePartitionCalls),
+		)
+	}
+	if !oldPC.isClosed() {
+		t.Errorf("expected old partition consumer to be closed")
 	}
 }
 
@@ -1861,18 +2097,35 @@ func newConsumerError(err error) *sarama.ConsumerError {
 	}
 }
 
-func TestConsume_TransientBrokerErrorSatisfiesMarker(t *testing.T) {
-	connectionRefused := &net.OpError{
+var (
+	errTransientConnectionRefused = &net.OpError{
 		Op:  "dial",
 		Net: "tcp",
 		Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
 	}
-	connectionReset := &net.OpError{
+	errTransientConnectionReset = &net.OpError{
 		Op:  "read",
 		Net: "tcp",
 		Err: os.NewSyscallError("read", syscall.ECONNRESET),
 	}
+	errTransientBrokenPipe = &net.OpError{
+		Op:  "write",
+		Net: "tcp",
+		Err: os.NewSyscallError("write", syscall.EPIPE),
+	}
+	errTransientIOTimeout = &net.OpError{
+		Op:  "read",
+		Net: "tcp",
+		Err: os.ErrDeadlineExceeded,
+	}
+	errTransientConnectionTimedOut = &net.OpError{
+		Op:  "read",
+		Net: "tcp",
+		Err: os.NewSyscallError("read", syscall.ETIMEDOUT),
+	}
+)
 
+func TestConsume_TransientBrokerErrorSatisfiesMarker(t *testing.T) {
 	tests := []struct {
 		name      string
 		err       error
@@ -1880,9 +2133,13 @@ func TestConsume_TransientBrokerErrorSatisfiesMarker(t *testing.T) {
 	}{
 		{name: "io.EOF", err: io.EOF, transient: true},
 		{name: "io.ErrUnexpectedEOF", err: io.ErrUnexpectedEOF, transient: true},
-		{name: "connection refused", err: connectionRefused, transient: true},
-		{name: "connection reset", err: connectionReset, transient: true},
+		{name: "connection refused", err: errTransientConnectionRefused, transient: true},
+		{name: "connection reset", err: errTransientConnectionReset, transient: true},
+		{name: "broken pipe", err: os.NewSyscallError("write", syscall.EPIPE), transient: true},
+		{name: "broken pipe op error", err: errTransientBrokenPipe, transient: true},
 		{name: "broker not available", err: sarama.ErrBrokerNotAvailable, transient: true},
+		{name: "io timeout", err: errTransientIOTimeout, transient: true},
+		{name: "connection timed out", err: errTransientConnectionTimedOut, transient: true},
 		{name: "rebalance timeout", err: stderrors.New("rebalance timeout"), transient: false},
 		{name: "auth failure", err: sarama.ErrSASLAuthenticationFailed, transient: false},
 		{name: "offset out of range", err: sarama.ErrOffsetOutOfRange, transient: false},
@@ -1958,5 +2215,150 @@ func TestConsume_TransientBrokerError_InnerErrorCallSite(t *testing.T) {
 				returnedErr,
 			)
 		}
+	}
+}
+
+func TestNextExpectedOffset(t *testing.T) {
+	tests := []struct {
+		name           string
+		creationOffset Offset
+		messages       []*sarama.ConsumerMessage
+		want           Offset
+	}{
+		{
+			name:           "no messages uses creation offset",
+			creationOffset: Offset(100),
+			messages:       nil,
+			want:           Offset(100),
+		},
+		{
+			name:           "one message uses offset plus one",
+			creationOffset: Offset(100),
+			messages: []*sarama.ConsumerMessage{
+				{Topic: "t", Partition: 0, Offset: 105},
+			},
+			want: Offset(106),
+		},
+		{
+			name:           "several messages uses last offset plus one",
+			creationOffset: Offset(100),
+			messages: []*sarama.ConsumerMessage{
+				{Topic: "t", Partition: 0, Offset: 105},
+				{Topic: "t", Partition: 0, Offset: 106},
+			},
+			want: Offset(107),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := nextExpectedOffset(tt.creationOffset, tt.messages)
+			if got != tt.want {
+				t.Errorf("nextExpectedOffset() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func newDecodeErrorTestConsumer(
+	topic Topic,
+	offsetManager *fakeOffsetManager,
+	handler *fakeMessageHandlerBatch,
+	pc *fakePartitionConsumer,
+) *offsetConsumer {
+	return &offsetConsumer{
+		saramaClientProvider: &testSaramaClientProvider{
+			client: &testSaramaClient{partitions: []int32{0}},
+		},
+		topic:               topic,
+		offsetManager:       offsetManager,
+		messageHandlerBatch: handler,
+		metrics:             &fakeMetricsConsumer{},
+		batchSize:           BatchSize(1),
+		logSampler:          &fakeLogSampler{},
+		waiter:              &fakeWaiter{},
+		consumerOptions:     ConsumerOptions{},
+		errorHandler:        NewConsumerErrorHandler(NewMetrics()),
+		skipper:             &fakeSkipper{},
+		saramaConsumerFunc: func(sarama.Client) (sarama.Consumer, error) {
+			return &testSaramaConsumer{
+				consumePartitionFn: func(string, int32, int64) (sarama.PartitionConsumer, error) {
+					return pc, nil
+				},
+			}, nil
+		},
+	}
+}
+
+func TestConsume_DecodeErrorCarriesCreationOffset(t *testing.T) {
+	topic := Topic("test-topic")
+	errCh := make(chan *sarama.ConsumerError, 1)
+	errCh <- &sarama.ConsumerError{
+		Topic:     topic.String(),
+		Partition: 0,
+		Err:       sarama.PacketDecodingError{Info: "CRC mismatch"},
+	}
+	pc := &fakePartitionConsumer{
+		messages: make(chan *sarama.ConsumerMessage, 1),
+		errors:   errCh,
+	}
+	consumer := newDecodeErrorTestConsumer(
+		topic,
+		&fakeOffsetManager{nextOffset: Offset(1000), fallbackOffset: OffsetOldest},
+		&fakeMessageHandlerBatch{},
+		pc,
+	)
+
+	err := consumer.Consume(context.Background())
+	if err == nil {
+		t.Fatalf("expected error, got nil")
+	}
+	if got := errors.DataFromError(err)["offset"]; got != int64(1000) {
+		t.Errorf("offset context data = %v, want %d", got, int64(1000))
+	}
+	for _, want := range []string{
+		"parition consumer returns error",
+		"consume failed",
+		"run failed",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("expected returned error to contain %q, got: %v", want, err)
+		}
+	}
+}
+
+func TestConsume_DecodeErrorCarriesLastDeliveredOffsetPlusOne(t *testing.T) {
+	topic := Topic("test-topic")
+	msgCh := make(chan *sarama.ConsumerMessage, 1)
+	msgCh <- &sarama.ConsumerMessage{Topic: topic.String(), Partition: 0, Offset: 105}
+	errCh := make(chan *sarama.ConsumerError, 1)
+	pc := &fakePartitionConsumer{messages: msgCh, errors: errCh}
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for len(msgCh) > 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		errCh <- &sarama.ConsumerError{
+			Topic:     topic.String(),
+			Partition: 0,
+			Err:       sarama.PacketDecodingError{Info: "CRC mismatch"},
+		}
+	}()
+	offsetManager := &fakeOffsetManager{nextOffset: Offset(100), fallbackOffset: OffsetOldest}
+	handler := &fakeMessageHandlerBatch{}
+	consumer := newDecodeErrorTestConsumer(topic, offsetManager, handler, pc)
+
+	err := consumer.Consume(context.Background())
+	if err == nil {
+		t.Fatalf("expected error, got nil")
+	}
+	if len(handler.received) != 1 {
+		t.Fatalf("expected 1 handled batch before the error, got %d", len(handler.received))
+	}
+	if offsetManager.markOffsetOffset != Offset(106) {
+		t.Errorf("marked offset = %d, want %d", offsetManager.markOffsetOffset, Offset(106))
+	}
+	if got := errors.DataFromError(err)["offset"]; got != int64(106) {
+		t.Errorf("offset context data = %v, want %d", got, int64(106))
 	}
 }
