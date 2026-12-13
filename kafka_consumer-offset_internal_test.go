@@ -177,8 +177,9 @@ func (f *testSaramaConsumer) ResumeAll() {}
 // testSaramaClient is a minimal fake implementing SaramaClient (which embeds sarama.Client).
 // It only implements the methods actually called by offsetConsumer.
 type testSaramaClient struct {
-	partitions []int32
-	closed     bool
+	partitions  []int32
+	closed      bool
+	getOffsetFn func(topic string, partition int32, time int64) (int64, error)
 }
 
 func (f *testSaramaClient) Partitions(topic string) ([]int32, error) { return f.partitions, nil }
@@ -223,6 +224,9 @@ func (f *testSaramaClient) RefreshBrokers(addrs []string) error { return nil }
 func (f *testSaramaClient) RefreshMetadata(topics ...string) error { return nil }
 
 func (f *testSaramaClient) GetOffset(topic string, partitionID int32, time int64) (int64, error) {
+	if f.getOffsetFn != nil {
+		return f.getOffsetFn(topic, partitionID, time)
+	}
 	return 0, nil
 }
 

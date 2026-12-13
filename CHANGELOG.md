@@ -10,6 +10,7 @@ Please choose versions by [Semantic Versioning](http://semver.org/).
 
 ## Unreleased
 
+- fix: retry the startup highwater-mark lookup with bounded backoff so a transient partition leader election (ErrNotLeaderForPartition / ErrLeaderNotAvailable) no longer fails service startup
 - fix: Classify Kafka partition leader-election errors (ErrLeaderNotAvailable / ErrNotLeaderForPartition) as transient broker errors in IsTransientBrokerError so startup and consumer paths retry instead of treating them as permanent
 
 ## v1.30.7

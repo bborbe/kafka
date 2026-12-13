@@ -1,7 +1,13 @@
 ---
-status: draft
+status: completed
 spec: [bug-nuke-dev-ge]
+summary: Added bounded context-aware retry to the startup high-water-mark lookup so transient partition leader-election errors no longer fail startup, with internal constants, fake extension, four tests, and a changelog entry.
+execution_id: f0cdb306-9125-557c-a821-2acc57f96404-exec-019-spec-bug-nuke-dev-ge-retry-highwater-marks
+dark-factory-version: dev
 created: "2026-12-13T11:41:00Z"
+queued: "2026-12-13T11:55:46Z"
+started: "2026-12-13T11:55:49Z"
+completed: "2026-12-13T11:58:32Z"
 task: f0cdb306-9125-557c-a821-2acc57f96404
 ---
 
