@@ -1,7 +1,9 @@
 ---
-status: approved
-approved: 2026-11-16T15:48:47.030691249Z
-kind: bug
+status: prompted
+approved: "2026-11-16T15:48:47.030691249Z"
+generating: "2026-12-13T11:33:44Z"
+prompted: "2026-12-13T11:45:51Z"
+task: f0cdb306-9125-557c-a821-2acc57f96404
 ---
 
 ## Summary

@@ -8,6 +8,10 @@ Please choose versions by [Semantic Versioning](http://semver.org/).
 * MINOR version when you add functionality in a backwards-compatible manner, and
 * PATCH version when you make backwards-compatible bug fixes.
 
+## Unreleased
+
+- fix: Classify Kafka partition leader-election errors (ErrLeaderNotAvailable / ErrNotLeaderForPartition) as transient broker errors in IsTransientBrokerError so startup and consumer paths retry instead of treating them as permanent
+
 ## v1.30.7
 
 - chore: update go module dependencies
