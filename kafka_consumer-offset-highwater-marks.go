@@ -11,8 +11,18 @@ import (
 	"github.com/bborbe/errors"
 	"github.com/bborbe/log"
 	"github.com/bborbe/run"
+	libtime "github.com/bborbe/time"
 	"github.com/golang/glog"
 )
+
+// highWaterMarksMaxAttempts bounds how many times the startup high-water-mark lookup is attempted.
+const highWaterMarksMaxAttempts = 6
+
+// highWaterMarksRetryBaseDelay is the wait before the second attempt; it doubles each retry.
+const highWaterMarksRetryBaseDelay = 500 * libtime.Millisecond
+
+// highWaterMarksRetryMaxDelay caps the per-attempt backoff.
+const highWaterMarksRetryMaxDelay = 5 * libtime.Second
 
 // NewOffsetConsumerHighwaterMarks creates a consumer that processes messages up to high watermarks.
 func NewOffsetConsumerHighwaterMarks(
@@ -131,7 +141,12 @@ func createTriggerOffsets(
 	topic Topic,
 	offsetManager OffsetManager,
 ) (map[Partition]Offset, error) {
-	currentHighWaterMarks, err := HighWaterMarks(ctx, saramaClient, topic)
+	currentHighWaterMarks, err := highWaterMarksWithRetry(
+		ctx,
+		saramaClient,
+		topic,
+		libtime.NewWaiterDuration(),
+	)
 	if err != nil {
 		return nil, errors.Wrapf(ctx, err, "get highwater marks failed")
 	}
@@ -153,6 +168,54 @@ func createTriggerOffsets(
 		readConsumerGroupOffsets,
 		currentHighWaterMarks,
 	), nil
+}
+
+// highWaterMarksWithRetry calls HighWaterMarks and retries with bounded backoff while the error
+// is transient (for example a partition leader election during startup). Non-transient errors are
+// returned immediately, and the total wait stays bounded so a genuinely broken broker still fails
+// startup.
+func highWaterMarksWithRetry(
+	ctx context.Context,
+	saramaClient sarama.Client,
+	topic Topic,
+	waiter libtime.WaiterDuration,
+) (PartitionOffsets, error) {
+	delay := highWaterMarksRetryBaseDelay
+	var lastErr error
+	for attempt := 1; attempt <= highWaterMarksMaxAttempts; attempt++ {
+		select {
+		case <-ctx.Done():
+			return nil, errors.Wrapf(ctx, ctx.Err(), "highwater marks retry cancelled")
+		default:
+		}
+
+		currentHighWaterMarks, err := HighWaterMarks(ctx, saramaClient, topic)
+		if err == nil {
+			return currentHighWaterMarks, nil
+		}
+		lastErr = err
+		if !IsTransientBrokerError(err) {
+			return nil, err
+		}
+		if attempt == highWaterMarksMaxAttempts {
+			break
+		}
+		glog.V(2).Infof(
+			"highwater marks attempt %d/%d failed transiently, retrying in %v: %v",
+			attempt,
+			highWaterMarksMaxAttempts,
+			delay,
+			err,
+		)
+		if err := waiter.Wait(ctx, delay); err != nil {
+			return nil, errors.Wrapf(ctx, err, "wait before highwater marks retry failed")
+		}
+		delay *= 2
+		if delay > highWaterMarksRetryMaxDelay {
+			delay = highWaterMarksRetryMaxDelay
+		}
+	}
+	return nil, lastErr
 }
 
 // combineConsumerGroupAndHighwaterMark combines consumer group offsets with highwater marks to determine trigger offsets.

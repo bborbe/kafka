@@ -75,7 +75,8 @@ func IsOffsetOutOfRange(err error) bool {
 
 // IsTransientBrokerError reports whether err's wrapped cause is a transient
 // broker-unreachable condition: an unexpected stream end, a refused, reset, or broken-pipe
-// connection, a network timeout, or an unavailable broker. These errors are expected during
+// connection, a network timeout, an unavailable broker, or a partition leader election
+// (ErrLeaderNotAvailable / ErrNotLeaderForPartition). These errors are expected during
 // broker restarts and failover and do not require operator attention.
 func IsTransientBrokerError(err error) bool {
 	if err == nil {
@@ -91,7 +92,9 @@ func IsTransientBrokerError(err error) bool {
 		errors.Is(cause, syscall.ECONNREFUSED) ||
 		errors.Is(cause, syscall.ECONNRESET) ||
 		errors.Is(cause, syscall.EPIPE) ||
-		errors.Is(cause, sarama.ErrBrokerNotAvailable)
+		errors.Is(cause, sarama.ErrBrokerNotAvailable) ||
+		errors.Is(cause, sarama.ErrLeaderNotAvailable) ||
+		errors.Is(cause, sarama.ErrNotLeaderForPartition)
 }
 
 // transientError marks an error as transient while keeping its cause reachable through Unwrap.

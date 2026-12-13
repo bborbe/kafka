@@ -177,8 +177,9 @@ func (f *testSaramaConsumer) ResumeAll() {}
 // testSaramaClient is a minimal fake implementing SaramaClient (which embeds sarama.Client).
 // It only implements the methods actually called by offsetConsumer.
 type testSaramaClient struct {
-	partitions []int32
-	closed     bool
+	partitions  []int32
+	closed      bool
+	getOffsetFn func(topic string, partition int32, time int64) (int64, error)
 }
 
 func (f *testSaramaClient) Partitions(topic string) ([]int32, error) { return f.partitions, nil }
@@ -223,6 +224,9 @@ func (f *testSaramaClient) RefreshBrokers(addrs []string) error { return nil }
 func (f *testSaramaClient) RefreshMetadata(topics ...string) error { return nil }
 
 func (f *testSaramaClient) GetOffset(topic string, partitionID int32, time int64) (int64, error) {
+	if f.getOffsetFn != nil {
+		return f.getOffsetFn(topic, partitionID, time)
+	}
 	return 0, nil
 }
 
@@ -2125,6 +2129,67 @@ var (
 	}
 )
 
+func TestIsTransientBrokerError(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil error", err: nil, want: false},
+		{name: "io.EOF", err: io.EOF, want: true},
+		{name: "broker not available", err: sarama.ErrBrokerNotAvailable, want: true},
+		{name: "leader not available", err: sarama.ErrLeaderNotAvailable, want: true},
+		{name: "not leader for partition", err: sarama.ErrNotLeaderForPartition, want: true},
+		{
+			name: "bborbe-wrapped KError not leader for partition",
+			err: errors.Wrapf(
+				ctx,
+				sarama.KError(sarama.ErrNotLeaderForPartition),
+				"wrapped kerror",
+			),
+			want: true,
+		},
+		{
+			name: "double-wrapped KError leader not available",
+			err: errors.Wrapf(
+				ctx,
+				errors.Wrapf(
+					ctx,
+					sarama.KError(sarama.ErrLeaderNotAvailable),
+					"inner wrap",
+				),
+				"outer wrap",
+			),
+			want: true,
+		},
+		{
+			name: "consumer error not leader for partition",
+			err: &sarama.ConsumerError{
+				Topic:     "test-topic",
+				Partition: 0,
+				Err:       sarama.ErrNotLeaderForPartition,
+			},
+			want: true,
+		},
+		{name: "offset out of range", err: sarama.ErrOffsetOutOfRange, want: false},
+		{
+			name: "sasl authentication failed",
+			err:  sarama.ErrSASLAuthenticationFailed,
+			want: false,
+		},
+		{name: "unrelated error", err: stderrors.New("boom"), want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsTransientBrokerError(tt.err); got != tt.want {
+				t.Errorf("IsTransientBrokerError(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestConsume_TransientBrokerErrorSatisfiesMarker(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -2138,6 +2203,12 @@ func TestConsume_TransientBrokerErrorSatisfiesMarker(t *testing.T) {
 		{name: "broken pipe", err: os.NewSyscallError("write", syscall.EPIPE), transient: true},
 		{name: "broken pipe op error", err: errTransientBrokenPipe, transient: true},
 		{name: "broker not available", err: sarama.ErrBrokerNotAvailable, transient: true},
+		{name: "leader not available", err: sarama.ErrLeaderNotAvailable, transient: true},
+		{
+			name:      "not leader for partition",
+			err:       sarama.ErrNotLeaderForPartition,
+			transient: true,
+		},
 		{name: "io timeout", err: errTransientIOTimeout, transient: true},
 		{name: "connection timed out", err: errTransientConnectionTimedOut, transient: true},
 		{name: "rebalance timeout", err: stderrors.New("rebalance timeout"), transient: false},
