@@ -12,10 +12,10 @@ import (
 
 func TestCombineConsumerGroupAndHighwaterMark(t *testing.T) {
 	tests := []struct {
+		name       string
 		offsets    map[Partition]Offset
 		highwaters map[Partition]Offset
 		want       map[Partition]Offset
-		name       string
 	}{
 		{
 			name:       "offset behind highwater needs a trigger at highwater-1",
