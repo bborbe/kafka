@@ -8,6 +8,10 @@ Please choose versions by [Semantic Versioning](http://semver.org/).
 * MINOR version when you add functionality in a backwards-compatible manner, and
 * PATCH version when you make backwards-compatible bug fixes.
 
+## Unreleased
+
+- fix: treat a stored consumer offset at or beyond the highwater mark as caught up in `combineConsumerGroupAndHighwaterMark`, so the offset trigger fires at startup instead of waiting for a message on an idle topic after an out-of-range fallback to newest
+
 ## v1.30.7
 
 - chore: update go module dependencies

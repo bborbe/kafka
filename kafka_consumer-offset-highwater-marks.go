@@ -174,9 +174,13 @@ func combineConsumerGroupAndHighwaterMark(
 			continue
 		}
 
-		if consumerGroupOffset == highwaterMarkOffset {
+		// A stored offset at or beyond the highwater mark means the consumer is caught up
+		// (a stored offset above the highwater falls back to newest, which is the highwater
+		// itself). Skip it so the trigger fires at startup instead of waiting for a message
+		// that may never arrive on an idle topic.
+		if consumerGroupOffset >= highwaterMarkOffset {
 			glog.V(3).
-				Infof("currentOffset(%d) == highwaterMarkOffset(%d) => skip", consumerGroupOffset, highwaterMarkOffset)
+				Infof("currentOffset(%d) >= highwaterMarkOffset(%d) => skip", consumerGroupOffset, highwaterMarkOffset)
 			continue
 		}
 
