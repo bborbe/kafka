@@ -1,5 +1,12 @@
 ---
-status: draft
+status: completed
+summary: Added bounded retry with run.Retry to startup trigger-offset computation, extended IsTransientBrokerError with three transient broker error classes, added tests, and updated CHANGELOG.md
+execution_id: kafka-trigger-offset-backoff-exec-019-trigger-offset-backoff-retry
+dark-factory-version: v0.201.8
+created: "2026-12-28T13:56:19Z"
+queued: "2026-12-28T13:56:19Z"
+started: "2026-12-28T14:01:29Z"
+completed: "2026-12-28T14:08:00Z"
 ---
 
 # Retry the startup trigger-offset computation on transient broker errors
