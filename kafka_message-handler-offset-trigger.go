@@ -11,6 +11,7 @@ import (
 	"github.com/IBM/sarama"
 	"github.com/bborbe/run"
 	"github.com/golang/glog"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // NewOffsetTriggerMessageHandler returns message handler that call the given trigger if all offset are reached
@@ -25,8 +26,14 @@ func NewOffsetTriggerMessageHandler(
 	var wg sync.WaitGroup
 	offsetCount := len(clonedTriggerOffset)
 	wg.Add(offsetCount)
+	consumerOffsetTriggerPending.With(prometheus.Labels{
+		"topic": topic.String(),
+	}).Add(1)
 	go func() {
 		wg.Wait()
+		consumerOffsetTriggerPending.With(prometheus.Labels{
+			"topic": topic.String(),
+		}).Add(-1)
 		trigger.Fire()
 		glog.V(2).Infof("reached %d highwaterMarks for %s => trigger fired", offsetCount, topic)
 	}()

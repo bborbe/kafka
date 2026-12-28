@@ -85,6 +85,12 @@ var (
 		Name:      "corrupt_batch_skipped_total",
 		Help:      "Kafka Consumer Corrupt Batch Skipped Counter",
 	}, []string{"topic", "partition"})
+	consumerOffsetTriggerPending = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "consumer",
+		Name:      "offset_trigger_pending",
+		Help:      "Offset triggers created but not yet fired, by topic",
+	}, []string{"topic"})
 )
 
 var (
@@ -180,6 +186,7 @@ func init() {
 		consumerCurrentOffset,
 		consumerErrorCounter,
 		consumerHighWaterMarkOffset,
+		consumerOffsetTriggerPending,
 		messageHandlerDurationMeasure,
 		messageHandlerFailureCounter,
 		messageHandlerSuccessCounter,
